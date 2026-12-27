@@ -1074,14 +1074,24 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size keeps the geometry unknown instead of guessed.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
+    // A configured VA size (self-shared VASPACE_SIZE) builds the device's own default
+    // space with `vaLimit = vaSize - 1`, so 0x801806 answers for it.
+    let (rc, sized) = caps(&mut node, client, client, 0x0c, 1 << 32);
+    assert_eq!(rc, 0);
+    assert_eq!(word(&sized, 0), 49);
+    // A size whose limit is past the chip's VA limit is refused.
+    let mut too_big = [0; 56];
+    too_big[4..8].copy_from_slice(&client.to_le_bytes());
+    too_big[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+    too_big[24..32].copy_from_slice(&(1u64 << 50).to_le_bytes());
     assert_eq!(
-        caps(&mut node, client, client, 0x0c, 1 << 32).0,
-        status::NOT_SUPPORTED.0
+        alloc(&mut node, &who, client, CLASS_DEVICE, &too_big).0,
+        status::INVALID_ARGUMENT.0
     );
     let mut invalid_size = [0; 56];
     invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
@@ -1090,6 +1100,53 @@ fn device_default_va_caps_with_pte_retry() {
         alloc(&mut node, &who, client, CLASS_DEVICE, &invalid_size).0,
         status::INVALID_ARGUMENT.0
     );
+}
+
+/// A self-shared device with `NV_DEVICE_ALLOCATION_FLAGS_VASPACE_SIZE` builds its own
+/// default space of `vaSpaceSize` bytes (`gvaspaceConstruct_`: `vaLimit = vaSize - 1`).
+/// Another client sharing that device inherits the same geometry, and the 0x90f1 index-3
+/// alias reports it too.
+#[test]
+fn device_default_space_honours_va_space_size() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let mut params = [0u8; 56];
+    params[4..8].copy_from_slice(&client.to_le_bytes());
+    params[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+    params[24..32].copy_from_slice(&(1u64 << 32).to_le_bytes());
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &params);
+    assert_eq!(st, status::OK.0);
+    let entry = node.classes.find(client, device).unwrap();
+    assert_eq!(entry.dma_limit, (1u64 << 32) - 1);
+    assert!(entry.default_va_geometry);
+    // The index-3 alias of the device's own space is constructed with the same bounds.
+    let mut alias = [0u8; super::vaspace::PARAMS_BYTES];
+    alias[0..4].copy_from_slice(&3u32.to_le_bytes());
+    let (st, alias_handle) = alloc(
+        &mut node,
+        &who,
+        device,
+        super::vaspace::CLASS_VASPACE,
+        &alias,
+    );
+    assert_eq!(st, status::OK.0);
+    let alias_space = node.classes.space(client, alias_handle).unwrap();
+    assert_eq!(alias_space.limit, (1u64 << 32) - 1);
+    assert_eq!(alias_space.start, super::vaspace::VA_START_MIN);
+    // Another client sharing the device inherits the explicit default space.
+    let second = root(&mut node, &who);
+    let mut shared = [0u8; 56];
+    shared[4..8].copy_from_slice(&client.to_le_bytes());
+    shared[16..20].copy_from_slice(&4u32.to_le_bytes());
+    let (st, shared_device) =
+        alloc_for_client(&mut node, &who, second, second, CLASS_DEVICE, &shared);
+    assert_eq!(st, status::OK.0);
+    let entry = node.classes.find(second, shared_device).unwrap();
+    assert_eq!(entry.dma_limit, (1u64 << 32) - 1);
+    assert!(entry.default_va_geometry);
 }
 
 #[test]

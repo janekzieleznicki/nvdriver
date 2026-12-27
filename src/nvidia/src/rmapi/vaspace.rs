@@ -36,9 +36,11 @@
 //! Not established, and answered NOT_SUPPORTED instead of guessed: a size together with
 //! the flags SHARED_MANAGEMENT (0x4, the limit is rounded to the root page size) or
 //! VA_INTERNAL_LIMIT (0x80, a limit below the internal range is refused); the default
-//! address space of a device made with VA flags or a VA size. On a version 1 chip the
-//! constructor accepts a MIRRORED space (its check is "the format is version 1"); it is
-//! still refused here on every chip.
+//! address space of a device that shares another client's device when that geometry is
+//! unknown. A self-shared device with VASPACE_SIZE gets its own default space with
+//! `vaLimit = vaSize - 1` (modeled in `gpu.rs`). On a version 1 chip the constructor
+//! accepts a MIRRORED space (its check is "the format is version 1"); it is still
+//! refused here on every chip.
 //!
 //! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
 //! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,

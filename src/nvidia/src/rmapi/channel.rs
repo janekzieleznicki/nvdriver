@@ -59,6 +59,7 @@ pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
 /// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
 pub const CLASS_I2M: u32 = 0xa140;
+pub const CLASS_DISP_SW: u32 = 0x9072;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
@@ -2463,6 +2464,8 @@ pub struct Object {
     pub handle: u32,
     pub channel: u32,
     pub class: u32,
+    /// `classEngineID` the 0x906f0101 query reports (the class id for engine classes).
+    pub class_engine_id: u32,
     /// `resourceDesc.engDesc` stored by `chandesConstruct`.
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
@@ -4777,6 +4780,7 @@ impl<A: RmAlloc> Table<A> {
             handle: request.handle,
             channel: request.parent,
             class: request.class,
+            class_engine_id: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
             rm_managed_gr,
@@ -6236,10 +6240,61 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        put(params, 4, object.class);
+        put(params, 4, object.class_engine_id);
         put(params, 8, object.class);
         put(params, 12, object.engine);
         status::OK
+    }
+
+    /// A software-engine channel child (`0x9072` `GF100_DISP_SW` / SW engine class). It has
+    /// no GPU context to allocate, but stock registers it among the channel's children so
+    /// 0x906f0101 reports its class and SW engine id (`0x22`).
+    pub fn soft_object_alloc(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent: u32,
+        class: u32,
+    ) -> NvStatus {
+        if class != CLASS_DISP_SW {
+            return status::INVALID_CLASS;
+        }
+        if self.channel(client, parent).is_none() {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        let class_engine_id = self
+            .objects
+            .iter()
+            .flatten()
+            .filter(|object| {
+                object.client == client && object.channel == parent && object.class == class
+            })
+            .count() as u32
+            + 1;
+        let Some(slot) = self.objects.alloc_slot() else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.object_serial += 1;
+        self.objects[slot] = Some(Object {
+            client,
+            handle,
+            channel: parent,
+            class,
+            class_engine_id,
+            engine_descriptor: 0x95a6_f500,
+            engine: 0x22,
+            rm_managed_gr: false,
+            serial: self.object_serial,
+        });
+        status::OK
+    }
+
+    pub fn soft_object_free(&mut self, client: u32, handle: u32) {
+        for slot in self.objects.iter_mut() {
+            if slot.is_some_and(|object| object.client == client && object.handle == handle) {
+                *slot = None;
+            }
+        }
     }
 
     /// 0xc36f0108 `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` (4 bytes). The token is

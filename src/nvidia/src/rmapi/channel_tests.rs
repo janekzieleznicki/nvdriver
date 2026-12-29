@@ -1049,10 +1049,27 @@ fn v100() -> Gpu {
     }
 }
 
+fn pascal() -> Gpu {
+    let mut gpu = v100();
+    let mut facts = GpuFacts::new(0x1360_00a1, 0x1c30_10de, 0x1249_10de, 0xa1);
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+    facts.video = Some(VideoRegion {
+        base: 0,
+        last: 0x7_eef5_ffff,
+    });
+    gpu.card.pci_info.device_id = 0x1c30;
+    gpu.facts = Some(facts);
+    gpu
+}
+
 impl World {
     fn bare() -> Self {
+        Self::bare_with(v100())
+    }
+
+    fn bare_with(gpu: Gpu) -> Self {
         let mut node = Box::new(Node::new());
-        node.gpus.add(v100()).unwrap();
+        node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
         let mut world = Self {
             node,
@@ -1072,7 +1089,11 @@ impl World {
     }
 
     fn new() -> Self {
-        let mut world = Self::bare();
+        Self::new_with_gpu(v100())
+    }
+
+    fn new_with_gpu(gpu: Gpu) -> Self {
+        let mut world = Self::bare_with(gpu);
         let client = world.client;
         world.populate(client);
         world
@@ -2323,6 +2344,50 @@ fn compute_channel_image_carries_its_subcontext() {
         .engine
         .log
         .contains(&format!("userd-clear {:x} 200", base + 0x2000)));
+}
+
+#[test]
+fn pascal_soft_channel_object_reports_class_and_swe_engine() {
+    let mut world = World::new_with_gpu(pascal());
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let query = |world: &mut World, object: u32| {
+        let mut params = vec![0u8; 16];
+        put(&mut params, 0, object);
+        let (result, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+        (result, word(&reply, 4), word(&reply, 8), word(&reply, 12))
+    };
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0070, channel::CLASS_DISP_SW, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(query(&mut world, 0x5c00_0070), (0, 1, 0x9072, 0x22));
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0071, channel::CLASS_DISP_SW, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(query(&mut world, 0x5c00_0071), (0, 2, 0x9072, 0x22));
+    assert_eq!(world.free(0x5c00_0070), 0);
+    assert_eq!(world.free(0x5c00_0071), 0);
+    assert_eq!(query(&mut world, 0x5c00_0070).0, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(query(&mut world, 0x5c00_0071).0, status::OBJECT_NOT_FOUND.0);
+    // The resource class table admits 0x9072 only below a channel; the server rejects
+    // a non-channel parent before the generic child path.
+    assert_eq!(
+        world
+            .alloc(DEVICE, 0x5c00_0072, channel::CLASS_DISP_SW, &[0; 16])
+            .0,
+        status::INVALID_OBJECT_PARENT.0
+    );
 }
 
 #[test]

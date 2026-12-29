@@ -16951,6 +16951,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             crate::rmapi::client::SystemView::pci_info(&*self.gpus, gpu_id).unwrap_or((0, 0, 0));
         ctrl_ext6::nvlink_local_device_info(params, location, pci_device_id)
     }
+    /// 0x9072 under a channel: a software engine child with no GPU context, registered in
+    /// the channel's object table so 0x906f0101 can report it. Other parents keep the
+    /// generic child-object behavior.
+    fn soft_channel_object(&mut self, object: &ObjectRef) -> NvStatus {
+        let parent_is_channel = self
+            .classes
+            .find(object.client, object.parent)
+            .is_some_and(|parent| parent.kind == Kind::Channel);
+        if !parent_is_channel {
+            return self.child(object, Kind::BinaryApi);
+        }
+        let st = self.classes.channels.soft_object_alloc(
+            object.client,
+            object.handle,
+            object.parent,
+            object.class,
+        );
+        if st != status::OK {
+            return st;
+        }
+        let st = self.child(object, Kind::EngineObject);
+        if st != status::OK {
+            self.classes
+                .channels
+                .soft_object_free(object.client, object.handle);
+        }
+        st
+    }
 
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
     // Out of line: inlining the class lookup here pushes `construct` past 1024 bytes of stack.
@@ -18088,7 +18116,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_GF100_TIMED_SEMAPHORE_SW
             | CLASS_SUBDEVICE_DIAG
             | CLASS_NV40_I2C
-            | CLASS_GF100_DISP_SF_USER
             | CLASS_GF100_ZBC_CLEAR
             | CLASS_MEMORY_MAPPER
             | CLASS_AMPERE_SMC_PARTITION_REF
@@ -18454,6 +18481,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_CHANNEL
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
+            CLASS_GF100_DISP_SF_USER => self.soft_channel_object(object),
             channel::CLASS_COMPUTE
             | channel::CLASS_COMPUTE_MAXWELL_A
             | channel::CLASS_COMPUTE_MAXWELL_B

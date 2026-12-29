@@ -10917,9 +10917,6 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        /* Do not create an identity-window mapping before or after BAR1 takeover. */
-        status = 0x56; /* NV_ERR_NOT_SUPPORTED */
     } else if (nv_rs_dyn_bar1_file_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
     } else if (!nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
@@ -11146,7 +11143,7 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
-        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        (offset & PAGE_MASK) != 0xfc00000ULL + (u64)block * PAGE_SIZE)
         return status;
     target = fget(descriptor);
     if (!target)

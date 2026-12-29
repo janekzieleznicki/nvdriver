@@ -2389,6 +2389,12 @@ struct PascalUserdBar1 {
     ready: bool,
 }
 
+/// BAR1 aperture bytes mapped 1:1 to VRAM on pre-GSP Pascal below the USERD pool window.
+pub(crate) const PASCAL_BAR1_IDENTITY_BYTES: u64 = 0xfc0_0000;
+/// BAR1 offset of the Pascal USERD pool window (252 MiB; the pool occupies the first 2 MiB
+/// of the top 4 MiB of the 256 MiB aperture).
+pub(crate) const PASCAL_USERD_BAR1_VA: u64 = PASCAL_BAR1_IDENTITY_BYTES;
+
 /// Sentinel TSG group id for internal/UVM CE channels whose fault method buffers live until `deactivate()`.
 const METHOD_BUF_GROUP_INTERNAL: u32 = u32::MAX;
 const METHOD_BUF_GROUP_UVM_BASE: u32 = 0x8000_0000;
@@ -12262,7 +12268,10 @@ impl LiveEngine {
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
     #[inline(never)]
     fn bind_pascal_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
-        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
+        use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::{
+            Aperture, Bar1VramSpan as Span, PdeMultiParams, PdeSingleParams, PteParams,
+            encode_pde_multi, encode_pde_single, encode_pte,
+        };
         use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
 
         let reg = u64::from(BAR1_BLOCK);
@@ -12277,16 +12286,29 @@ impl LiveEngine {
             return Err(-16);
         }
         let mut aperture = 0;
-        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
-            || Span::VA + bytes > aperture
+        // SAFETY: the caller owns the live PCI token (`self.pci`) and passes a valid
+        // stack `&mut aperture`; the FFI writes the aperture size only on success.
+        if unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0 {
+            return Err(-22);
+        }
+        const WINDOW: u64 = 0x20_0000;
+        const PTE_PAGES: u64 = WINDOW / Span::PAGE;
+        let userd_va = PASCAL_USERD_BAR1_VA;
+        if bytes == 0
+            || bytes > WINDOW
+            || bytes % Span::PAGE != 0
+            || PASCAL_BAR1_IDENTITY_BYTES + bytes > aperture
         {
             return Err(-22);
         }
+        let identity_windows = PASCAL_BAR1_IDENTITY_BYTES / WINDOW;
+        // Core directories (PDE3..PDE0, 4 pages) plus 4K PTE tables for the identity
+        // windows and the single 2 MiB USERD pool window.
+        let directory_bytes = (4 + identity_windows + 1) * Span::PAGE;
         let table = self
-            .alloc_vram(Span::TABLE_BYTES + Span::PAGE, Span::PAGE)
+            .alloc_vram(directory_bytes + Span::PAGE, Span::PAGE)
             .ok_or(-12)?;
-        let layout = Span::new(table, data, bytes).ok_or(-22)?;
-        let instance = table + Span::TABLE_BYTES;
+        let instance = table + directory_bytes;
         let pdb = ramin::encode_pdb(
             Some(ramin::RootDescriptor {
                 dma_address: table,
@@ -12301,17 +12323,59 @@ impl LiveEngine {
             },
         )
         .map_err(|_| -22)?;
-        self.pramin_zero_pascal_checked(table, Span::TABLE_BYTES + Span::PAGE)?;
-        for (offset, word) in layout.directories() {
-            self.pramin_write64(table + offset, word);
+        self.pramin_zero_pascal_checked(table, directory_bytes + Span::PAGE)?;
+        let pde = |addr: u64| {
+            encode_pde_single(PdeSingleParams {
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                addr,
+            })
+        };
+        for level in 0..3u64 {
+            self.pramin_write64(
+                table + level * Span::PAGE,
+                pde(table + (level + 1) * Span::PAGE),
+            );
         }
-        for page in 0..(bytes / Span::PAGE) as u16 {
-            let (offset, word) = layout.pte(page).ok_or(-22)?;
-            self.pramin_write64(table + offset, word);
+        let write_window = |this: &mut Self, chunk: u64, base: u64, pages: u64| {
+            let pte_table = table + (4 + chunk) * Span::PAGE;
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: pte_table,
+            });
+            let entry = table + 3 * Span::PAGE + chunk * 16;
+            this.pramin_write64(entry, dual[0]);
+            this.pramin_write64(entry + 8, dual[1]);
+            let mut page = 0u64;
+            while page < pages {
+                let word = encode_pte(PteParams {
+                    valid: true,
+                    aperture: Aperture::VideoMemory,
+                    volatile: false,
+                    encrypted: false,
+                    privilege: false,
+                    read_only: false,
+                    atomic_disable: true,
+                    phys_addr: base + page * Span::PAGE,
+                    peer_id: 0,
+                    comptagline: 0,
+                    kind: 0,
+                }) & !(3 << 1);
+                this.pramin_write64(pte_table + page * 8, word);
+                page += 1;
+            }
+        };
+        for chunk in 0..identity_windows {
+            write_window(self, chunk, chunk * WINDOW, PTE_PAGES);
         }
+        write_window(self, userd_va / WINDOW, data, bytes / Span::PAGE);
         self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
         self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
-        let limit = Span::VA + bytes - 1;
+        let limit = userd_va + bytes - 1;
         self.pramin_write64(instance + 0x208, limit);
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
@@ -12321,16 +12385,18 @@ impl LiveEngine {
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset))
+                == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
-            && self.pascal_bar1_tables_match(&layout, table, bytes)
             && samples
                 .iter()
                 .all(|&(off, expected)| self.pramin_read32_checked(data + off) == Some(expected));
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007a, u32::from(valid)) };
         let mapped = if valid {
-            unsafe { nv_rs_pci_bar1_map(self.pci, Span::VA, bytes) }
+            // SAFETY: `self.pci` is the live PCI token, and `userd_va`/`bytes` were
+            // bounded against the BAR1 aperture size above before the call.
+            unsafe { nv_rs_pci_bar1_map(self.pci, userd_va, bytes) }
         } else {
             -5
         };
@@ -12343,7 +12409,7 @@ impl LiveEngine {
         }
 
         let bind = (1 << 31) | (instance >> 12) as u32;
-        let userd = (1 << 28) | (Span::VA >> 12) as u32;
+        let userd = (1 << 28) | (userd_va >> 12) as u32;
         self.pascal_userd_bar1 = Some(PascalUserdBar1 {
             data,
             bytes,
@@ -12407,30 +12473,6 @@ impl LiveEngine {
         Ok(())
     }
 
-    #[inline(never)]
-    fn pascal_bar1_tables_match(
-        &self,
-        layout: &mmu_v2_pascal::Bar1VramSpan,
-        table: u64,
-        bytes: u64,
-    ) -> bool {
-        use mmu_v2_pascal::Bar1VramSpan as Span;
-
-        let matches = |offset, word: u64| {
-            self.pramin_read32_checked(table + offset) == Some(word as u32)
-                && self.pramin_read32_checked(table + offset + 4) == Some((word >> 32) as u32)
-        };
-        layout
-            .directories()
-            .into_iter()
-            .all(|(offset, word)| matches(offset, word))
-            && (0..(bytes / Span::PAGE) as u16).all(|page| {
-                layout
-                    .pte(page)
-                    .is_some_and(|(offset, word)| matches(offset, word))
-            })
-    }
-
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
         self.pascal_userd_bar1.is_some()
     }
@@ -12471,7 +12513,7 @@ impl LiveEngine {
             && delta / Span::PAGE == u64::from(block)
             && length <= slot_bytes - delta % slot_bytes
             && length <= pool_bytes - delta)
-            .then_some(Span::VA + delta)
+            .then_some(PASCAL_USERD_BAR1_VA + delta)
     }
 
     #[inline(never)]

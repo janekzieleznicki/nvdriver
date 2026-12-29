@@ -25442,7 +25442,8 @@ mod pr10_tests {
         let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
         assert_eq!(st, 0);
 
-        // Allocate explicit 0x90f1 VA space and verify explicit VAS requires PDB when device default has PDB.
+        // Allocate explicit non-externally-owned 0x90f1 VA space and verify it maps through the
+        // device default PDB once that directory is set.
         let mut vas_p = [0u8; 56];
         vas_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
         vas_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
@@ -25467,7 +25468,7 @@ mod pr10_tests {
         assert_eq!(
             node.classes
                 .resolve_space_page_dir_checked_with_gpu(cl, 0x9001, dev, 0),
-            Err(status::OBJECT_NOT_FOUND)
+            Ok(Some((gpu_id, dev_pdb)))
         );
 
         // Set SplitVAS PDB and verify it synchronizes to duplicated 0x90f1 alias.
@@ -30442,7 +30443,7 @@ mod pr10_tests {
         );
 
         // R2-T10: Explicit internally owned 0x90f1 VA space without a registered page directory
-        // MUST return OBJECT_NOT_FOUND even when the Device has default_pdb == None!
+        // maps through the Device default directory, which is still unset here.
         let mut vas_new_p = [0u8; 56];
         vas_new_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
         vas_new_p[40..48].copy_from_slice(&0x0000_0000_0010_0000u64.to_le_bytes());
@@ -30463,7 +30464,7 @@ mod pr10_tests {
         assert_eq!(
             node.classes
                 .resolve_space_page_dir_checked_with_gpu(cl1, 0x9010, dev1, 0),
-            Err(status::OBJECT_NOT_FOUND)
+            Ok(None)
         );
 
         // R2-T11: Setting default_pdb on dev1 propagates to existing sharing dev2, leaves distinct

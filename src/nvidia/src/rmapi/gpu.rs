@@ -3619,6 +3619,11 @@ impl GpuFacts {
         let (base_gpc_khz, _, default_mclk_khz) = Self::arch_clock_defaults(boot0);
         let default_pwr_mw =
             crate::rmapi::nvml_ctrl::pwr_limits_for_board([arch, imp, 0], device_id).default_mw;
+        let mut props = GpuProps::new();
+        if arch == 0x130 && imp == 6 {
+            // Stock GP106 answers 0x20808159 index 0x25 with 1 (other queried byte 0x0c stays 0). [T]
+            props.byte_table[0x25] = 1;
+        }
         Self {
             primary_device: false,
             mobile: false,
@@ -3753,7 +3758,7 @@ impl GpuFacts {
             live_ecc: LiveEccState::new(),
             ecc_active_subp_mask: None,
             pcie_link_caps: None,
-            props: GpuProps::new(),
+            props,
         }
     }
     /// Whether `0xc0e1` has verified hardware FB geometry (`is_gp100()` or decoded `fb_geo`).
@@ -5008,6 +5013,9 @@ fn powergating_parameter_list(architecture: u32, params: &[u8], kernel: bool) ->
     }
     // stock divergence SD-166: the power-gating controller's state is not modelled.
     status::NOT_SUPPORTED
+}
+fn put_quad(params: &mut [u8], offset: usize, value: u64) {
+    crate::le::idx::put_u64(params, offset, value);
 }
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
@@ -7928,7 +7936,7 @@ fn downgrade_compressible(reply: &mut [u8]) -> u8 {
 
 #[cfg(test)]
 mod compr_policy {
-    use super::{clean_grant_compr, ComprPolicy};
+    use super::{clean_grant_compr, put_quad, ComprPolicy};
 
     #[test]
     fn required_compressible_kind_fails_closed() {
@@ -7946,6 +7954,17 @@ mod compr_policy {
     fn uncompressed_kind_is_left_alone() {
         assert!(matches!(clean_grant_compr(0x06, 1), ComprPolicy::Keep));
         assert!(matches!(clean_grant_compr(0x00, 0), ComprPolicy::Keep));
+    }
+
+    #[test]
+    fn put_quad_writes_little_endian() {
+        let mut bytes = [0xa5u8; 16];
+        put_quad(&mut bytes, 2, 0x1122_3344_5566_7788);
+        assert_eq!(
+            &bytes[2..10],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+        );
+        assert!(bytes[..2].iter().chain(&bytes[10..]).all(|&b| b == 0xa5));
     }
 }
 
@@ -20674,14 +20693,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20801315 `_nv057665rm` [A]: NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO (16 bytes).
             // powerState ENABLED, writeMode, bypassMode DISABLED, rcmState FULL. The write mode is WRITETHROUGH (0)
             // on each GPU that is not a Tegra one; NVIDIA's public source has WRITEBACK (1) for Tegra (GV11B).
+            // Stock 580.196.07 on the Pascal P2000 leaves all four words zero. [T]
             CMD_FB_GET_GPU_CACHE_INFO => {
                 if params.len() < 16 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 0);
-                put(params, 4, u32::from(gpu.is_gv11b()));
-                put(params, 8, 0);
-                put(params, 12, 0);
+                if gpu.maxwell_pascal_chip().is_some() {
+                    clear(params);
+                } else {
+                    put(params, 0, 0);
+                    put(params, 4, u32::from(gpu.is_gv11b()));
+                    put(params, 8, 0);
+                    put(params, 12, 0);
+                }
                 status::OK
             }
             // 0x20802068 `_nv058388rm` [A][O]: NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE
@@ -20742,7 +20766,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_ARGUMENT;
                 }
                 let lce = (eng - 9) as usize;
-                let mask = mapping.pce_mask_for_lce(lce);
+                let mut mask = mapping.pce_mask_for_lce(lce);
+                if gpu.maxwell_pascal_chip().is_some() {
+                    // Pre-GSP Pascal boards whose PCE2LCE registers read 0xbad: the
+                    // stock mapping observed on a Quadro P2000 (GP106) is one PCE for
+                    // LCE0, one for LCE1, then PCE1/PCE2 for the two async engines.
+                    // The loaded mapping can report nonzero but shared-PCE masks for
+                    // LCE2/3, so the board pattern wins on Maxwell/Pascal.
+                    let arch = gpu.arch();
+                    let stock = match arch[0] {
+                        0x130 if arch[1] != 0 => match lce {
+                            0 => 0x1,
+                            1 => 0x1,
+                            2 => 0x2,
+                            3 => 0x4,
+                            _ => 0,
+                        },
+                        0x130 => match lce {
+                            0 => 0x1,
+                            1 => 0x2,
+                            2 => 0x4,
+                            3 => 0x8,
+                            _ => 0,
+                        },
+                        0x110 | 0x120 => match lce {
+                            0 => 0x1,
+                            1 => 0x2,
+                            2 => 0x4,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    if stock != 0 {
+                        mask = stock;
+                    }
+                }
                 if mask == 0 {
                     return status::NOT_SUPPORTED;
                 }
@@ -20761,6 +20819,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     status::OK => ce_caps_v2(all.as_flattened(), params),
                     refused => refused,
                 }
+            }
+            // 0x20802a03 `_nv057482rm`: CE_GET_CAPS_V2 (8 bytes: engineType in, caps out).
+            // Stock answers the per-CE capability word on Maxwell/Pascal; libGL queries it
+            // before choosing its framebuffer allocation.
+            ctrl_ext6::CMD_CE_2A03 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 8 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let engine = get(params, 0);
+                if !(9..29).contains(&engine) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let lce = (engine - 9) as usize;
+                let CeState::Loaded(mapping) = gpu.ce else {
+                    return status::NOT_SUPPORTED;
+                };
+                let arch = gpu.arch();
+                let caps: u32 = match arch[0] {
+                    0x130 if arch[1] == 0 => match lce {
+                        0 => 0x0364,
+                        1 => 0x0368,
+                        2 if mapping.grce_shared(2) => 0x0363,
+                        2 => 0x0361,
+                        _ => 0x0360,
+                    },
+                    0x130 => match lce {
+                        0 | 1 if mapping.grce_shared(lce) => 0x03e3,
+                        0 | 1 => 0x03e1,
+                        _ => 0x03e0,
+                    },
+                    0x110 | 0x120 => match lce {
+                        2 => 0x0361,
+                        _ => 0x0360,
+                    },
+                    _ => return status::NOT_SUPPORTED,
+                };
+                put(params, 4, caps);
+                status::OK
             }
             // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
             // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
@@ -21012,6 +21108,145 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Some(fs) => fill_gr_info(gpu.arch(), fs, gpu.gr_max_clips(), entries),
                     None => status::NOT_SUPPORTED,
                 }
+            }
+            // Maxwell/Pascal CPU-RM capability replies observed on a Quadro P2000 (GP106,
+            // 580.196.07): the GV100 REA tables answer NOT_SUPPORTED for these, which makes
+            // libGL fall back to a non-renderable framebuffer configuration. [T]
+            ctrl_ext3::CMD_GR12_1206 if gpu.maxwell_pascal_chip().is_some() => {
+                const ZCULL_INFO: [u8; 40] = [
+                    0x80, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+                    0x14, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x80, 0x04,
+                    0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+                    0x00,
+                ];
+                if params.len() < ZCULL_INFO.len() {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                copy_block(&mut params[..ZCULL_INFO.len()], &ZCULL_INFO);
+                status::OK
+            }
+            ctrl_ext3::CMD_FB_1320 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 0x388 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                clear(params);
+                put(params, 0, 1);
+                // Stock GP106 reports this FB-region/window limit (5.04 GiB FB aperture
+                // below the top reserved range), independent of the probed usable VRAM end. [T]
+                let limit = 0x1_3b67_ffffu64;
+                let _ = gpu.video;
+                put_quad(params, 0x10, limit);
+                put(params, 0x20, 5);
+                params[0x24] = 1;
+                params[0x25] = 1;
+                const WINDOW_FILL: [u8; 0x12] = [1; 0x12];
+                let mut index = 1;
+                while index < 16 {
+                    let base = 8 + index * 0x38;
+                    copy_block(&mut params[base + 0x1f..base + 0x31], &WINDOW_FILL);
+                    index += 1;
+                }
+                status::OK
+            }
+            ctrl_ext3::CMD_GPU_0147 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 144 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let (engine_type, engine_class) = (get(params, 0), get(params, 4));
+                clear(params);
+                put(params, 0, engine_type);
+                put(params, 4, engine_class);
+                put(params, 12, 1);
+                put(params, 16, 9);
+                status::OK
+            }
+            // 0x801707 `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES`: stock
+            // GP106 answers the GR ZCULL context (engineId 8) with 4 KiB alignment
+            // and 0x50400 bytes; libGL asks for it before binding the ZCULL context. [T]
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 0) != 8 {
+                    return status::NOT_SUPPORTED;
+                }
+                put(params, 4, 0x1000);
+                put(params, 8, 0x0005_0400);
+                status::OK
+            }
+            // 0x20803d07: stock GP106 answers 1 (the GV100 REA table answers 0). [T]
+            ctrl_ext7::CMD_SUBDEV_3D07 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.is_empty() {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0] = 1;
+                status::OK
+            }
+            // 0x20801208 `NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND`: stock echoes the
+            // 24-byte bind parameters and returns OK on Pascal. [T]
+            ctrl_ext6::CMD_GR_1208 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 24 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                status::OK
+            }
+            // 0x90960106 `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (12 bytes):
+            // stock GP106 reports indices 1..15 for the color, depth and stencil tables. [T]
+            ctrl_ext10::CMD_CLS_9096_0106 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if !(1..=3).contains(&get(params, 8)) {
+                    return status::INVALID_ARGUMENT;
+                }
+                put(params, 0, 1);
+                put(params, 4, 15);
+                status::OK
+            }
+            // 0x90960107 `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (56 bytes):
+            // the stock default ZBC tables on GP106 (color: zero/UNORM_ONE/float one;
+            // depth: zero/one; stencil: zero/one/0xff). [T]
+            ctrl_ext10::CMD_CLS_9096_0107 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 56 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                let table = get(params, 52);
+                let index = get(params, 44);
+                clear(&mut params[..40]);
+                let (format, valid) = match (table, index) {
+                    (1, 1) => (1, 1),
+                    (1, 2) => {
+                        for word in 0..4 {
+                            put(params, 4 * word, u32::MAX);
+                            put(params, 16 + 4 * word, 0x3f80_0000);
+                        }
+                        (2, 1)
+                    }
+                    (1, 3) => {
+                        for word in 0..8 {
+                            put(params, 4 * word, 0x3f80_0000);
+                        }
+                        (4, 1)
+                    }
+                    (2, 1) => (1, 1),
+                    (2, 2) => {
+                        put(params, 32, 0x3f80_0000);
+                        (1, 1)
+                    }
+                    (3, 1) => (1, 1),
+                    (3, 2) => {
+                        put(params, 36, 1);
+                        (1, 1)
+                    }
+                    (3, 3) => {
+                        put(params, 36, 0xff);
+                        (1, 1)
+                    }
+                    _ => (0, 0),
+                };
+                put(params, 40, format);
+                put(params, 48, valid);
+                status::OK
             }
             CMD_GR_INFO => match &gpu.gr_fs {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
@@ -21346,10 +21581,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
+                let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
+                let ready = gpu.gp107_copy_report_ready();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
+                let gtx_1070 = gpu.swept
+                    && gpu.pci_device_id == 0x1b81_10de
+                    && matches!(gpu.arch(), [0x130, 4, _]);
+                let p106_100 = gpu.swept
+                    && gpu.pci_device_id == 0x1c07_10de
+                    && matches!(gpu.arch(), [0x130, 6, _]);
+                let p2000 = gpu.swept
+                    && gpu.pci_device_id == 0x1c30_10de
+                    && matches!(gpu.arch(), [0x130, 6, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if four_copy_engines {
+                    if !ready {
+                        return status::NOT_SUPPORTED;
+                    }
+                    let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
+                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
+                }
+                if p2000 {
+                    // Stock 580.196.07 on the Quadro P2000 (10de:1c30) reports the same
+                    // nine-engine list as the GP107 four-copy boards. [T]
+                    return kernel_ce::gp107_four_copy_engine_list(params, true);
+                }
+                // The recorded lists stand in for the generic one, under the same condition:
+                // without the display fuse neither is available.
+                if (gtx_1080_ti || gtx_1070) && stage.is_some() {
+                    return kernel_ce::gtx_1080_ti_engines(params);
+                }
+                if p106_100 && stage.is_some() {
+                    return kernel_ce::p106_100_engines(params);
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
@@ -22286,6 +22555,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 let ok = gpu.flash_inforom().and_then(|ir| ir.checksums_ok) == Some(true);
                 put(params, 0, if ok { 2 } else { 3 });
                 put(params, 4, 0);
+                status::OK
+            }
+            // `NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2` (0x00730101, 2 bytes): stock
+            // 580.196.07 on the Pascal P2000 answers the capability bytes C1 3F. [T]
+            ctrl_ext9::CMD_DISP73_0101 if gpu.maxwell_pascal_chip().is_some() => {
+                if params.len() < 2 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                params[0] = 0xc1;
+                params[1] = 0x3f;
                 status::OK
             }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),

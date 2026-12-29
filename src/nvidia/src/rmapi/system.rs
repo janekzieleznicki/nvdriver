@@ -371,6 +371,10 @@ impl GpuTable {
                 .as_ref()
                 .is_some_and(|facts| matches!(facts.arch(), [0x130, 0, _]));
             let gsp = gpu.facts.as_ref().is_some_and(|f| f.is_gsp_rm());
+            let gp106 = gpu
+                .facts
+                .as_ref()
+                .is_some_and(|facts| matches!(facts.arch(), [0x130, 6, _]));
             let sli_status = if gsp {
                 SLI_STATUS_GPU_NOT_SUPPORTED
                     | if others == 0 {
@@ -380,12 +384,15 @@ impl GpuTable {
                     }
             } else if gp100 {
                 SLI_STATUS_GPU_NOT_SUPPORTED
+            } else if gp106 && others == 0 {
+                SLI_STATUS_INVALID_GPU_COUNT
             } else {
                 0
             };
             let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
+                bit4: gp106 && !gsp,
                 ..IdFlags::default()
             };
             flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));

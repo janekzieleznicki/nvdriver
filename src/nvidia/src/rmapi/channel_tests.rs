@@ -2391,6 +2391,44 @@ fn pascal_soft_channel_object_reports_class_and_swe_engine() {
 }
 
 #[test]
+fn pascal_gl_classes_are_gr_classes() {
+    for class in [0xc097, 0xc197, 0xa140, 0xb097, 0xb197] {
+        assert!(channel::is_gr_class(class), "class {class:#x}");
+    }
+    for class in [0xc0b5, channel::CLASS_DISP_SW] {
+        assert!(!channel::is_gr_class(class), "class {class:#x}");
+    }
+}
+
+#[test]
+fn gp107_ramfc_channel_skips_subcontext_table() {
+    let mut world = World::new();
+    world.engine.pascal_runtime_ramfc = true;
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x2a0 + 16 * 0x3f), None);
+    assert!(world
+        .engine
+        .log
+        .iter()
+        .all(|line| !line.contains("+2a0") && !line.contains("+690")));
+}
+
+#[test]
 fn video_userd_clears_the_aligned_slot() {
     let mut world = World::new();
     world.compute_group(TSG, SHARE);

@@ -55,6 +55,10 @@ pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
+pub const CLASS_3D_MAXWELL_A: u32 = 0xb097;
+pub const CLASS_3D_MAXWELL_B: u32 = 0xb197;
+pub const CLASS_3D_PASCAL_A: u32 = 0xc097;
+pub const CLASS_3D_PASCAL_B: u32 = 0xc197;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
 /// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
@@ -94,7 +98,17 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_MAXWELL_A
+                | CLASS_3D_MAXWELL_B
+                | CLASS_3D_PASCAL_A
+                | CLASS_3D_PASCAL_B
+                | CLASS_3D_VOLTA
+                | CLASS_TWOD
+                | CLASS_I2M
+        )
 }
 
 #[inline]
@@ -4399,7 +4413,10 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        if result == status::OK && mmu_v1_chip.is_none() {
+        if result == status::OK
+            && mmu_v1_chip.is_none()
+            && !engine.uses_pascal_runtime_ramfc(gpu)
+        {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -5705,7 +5722,15 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, group_handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if group.gpu != gpu {
+        if group.gpu != gpu
+            || !self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && is_gr_class(object.class)
+                    && self
+                        .channel(client, object.channel)
+                        .is_some_and(|channel| channel.group == group.handle)
+            })
+        {
             return status::INVALID_OBJECT;
         }
         if flags & 2 != 0 {

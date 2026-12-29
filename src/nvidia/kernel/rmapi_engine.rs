@@ -23,8 +23,8 @@ use nv_rs_core::gpu::gv100_irq_service::{
     PFB_NISO_INTR, PFB_NISO_INTR_EN_CLEAR, PFB_NISO_INTR_EN_SET, PFIFO_INTR_0_PBDMA_INTR,
     PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_HUB, PMC_BIT_PFIFO,
     PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_CLEAR_0, PMC_INTR_EN_SET_0,
-    XID_FIFO_CTXSW_TIMEOUT, XID_MMU_FAULT, XID_PBDMA_ERROR, XID_PBDMA_PUSHBUFFER_CRC_MISMATCH,
-    XVE_EOI,
+    PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_MMU_FAULT, XID_PBDMA_ERROR,
+    XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, XVE_EOI,
 };
 use nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_CHANNEL_INTR;
 use nv_rs_core::gpu::legacy_hal::{
@@ -8561,6 +8561,26 @@ impl LiveEngine {
             if has_sink && bank_outcome.pbdma_fatal_xid != 0 {
                 log_gv100_service_outcome(self.gpu_id, &bank_outcome, 0, 0, 0);
             }
+            if self
+                .pci_read32_checked(0x4_0108 + p * 0x2000)
+                .ok()
+                .and_then(nv_rs_core::gpu::gr_golden::checked_pri_status)
+                .is_some_and(|v| (v & PPBDMA_INTR_0_DEVICE) != 0)
+            {
+                // SW-class methods (subchannels 5..7, e.g. 0x9072 DISP_SW VBlank
+                // operations) freeze the PBDMA until host software retires their
+                // METHOD_VALID slots and clears the DEVICE bit. [T]
+                for slot in 0..4u64 {
+                    let reg = 0x4_00c0 + p * 0x2000 + slot * 8;
+                    let word = self.rd32(reg);
+                    if word != u32::MAX
+                        && (word & 0x8000_0000) != 0
+                        && (5..=7).contains(&((word >> 16) & 7))
+                    {
+                        self.wr32(reg, word & !0x8000_0000);
+                    }
+                }
+            }
             match step {
                 Ok(PbdmaServiceStep::Serviced) => {}
                 Ok(PbdmaServiceStep::DeferredForSink) => {
@@ -12660,10 +12680,10 @@ impl LiveEngine {
                 self.runlist_bufs[rl][b] = addr;
             }
         }
-        let main_sz = if main_ctx_size != 0 {
-            main_ctx_size
-        } else {
-            0x18_0000
+        let main_sz = match graphics {
+            Some(saved) if saved.template_bytes != 0 => saved.template_bytes,
+            _ if main_ctx_size != 0 => main_ctx_size,
+            _ => 0x18_0000,
         };
         self.gr_ctx_sizes[0] = ContextBuffer {
             size: main_sz,
@@ -12684,6 +12704,19 @@ impl LiveEngine {
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+        }
+        if graphics.is_some() {
+            // Signed Pascal runtime FIFO interrupt enables: PBDMA device/SW
+            // methods, runlist events and scheduling faults must reach the IRQ
+            // thread, which retires SW method slots before acking the PBDMA. [T]
+            self.wr32(0x2528, 0x8000_0000);
+            self.wr32(0x2140, 0x7b81_0101);
+            let pbdmas = (self.rd32(0x2004) & 0xff).min(16);
+            for p in 0..pbdmas {
+                let base = 0x4_0000u64 + p as u64 * 0x2000;
+                self.wr32(base + 0x10c, 0xefef_f6ff);
+                self.wr32(base + 0x14c, 0x1f);
+            }
         }
         self.active = true;
         #[cfg(not(nv_rs_edu_guest))]
@@ -24030,6 +24063,23 @@ mod tests {
             vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0xdead_0000, 0x80)]
         );
         assert!(mock_writes_to(0x259c).contains(&(1 << 3)));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn pbdma_sw_method_slot_is_retired_before_ack() {
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(
+            &mock,
+            &[
+                (0x4_0108, PPBDMA_INTR_0_DEVICE),
+                (0x4_00c0, 0x8000_0000 | (5 << 16)),
+                (0x4_00c8, 0x8000_0000 | (1 << 16)),
+            ],
+        );
+        eng.service_interrupts();
+        assert!(mock_writes_to(0x4_00c0).contains(&(5 << 16)));
+        assert!(mock_writes_to(0x4_00c8).is_empty());
         eng.clear_and_free();
     }
 

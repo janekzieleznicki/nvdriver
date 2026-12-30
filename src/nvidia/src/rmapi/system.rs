@@ -839,8 +839,12 @@ impl SystemView for GpuTable {
                         .facts
                         .as_ref()
                         .is_some_and(|f| f.brand_caps & super::brand_caps::QUADRO != 0);
+                    let gp106 = gpu
+                        .facts
+                        .as_ref()
+                        .is_some_and(|f| matches!(f.arch(), [0x130, 6, _]));
                     let mut attached = gpu.attached?;
-                    attached.flags.bit4 = quadro;
+                    attached.flags.bit4 = quadro || gp106;
                     Some(attached)
                 })
                 .filter(|gpu| floor.is_none_or(|floor| gpu.gpu_instance > floor))

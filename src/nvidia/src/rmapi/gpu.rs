@@ -4173,6 +4173,11 @@ impl GpuFacts {
             _ => 0,
         }
     }
+    /// Whether the GPU uses the Turing+ memory kinds (Maxwell/Pascal/Volta, including GV100,
+    /// stay on the legacy pre-Turing paths).
+    pub fn turing_plus(&self) -> bool {
+        !self.is_gv100() && self.arch()[0] >= 0x160
+    }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then that rating (or the architecture default), unless the live
     /// clock is above it in whole MHz. Stock answers the clock of the VBIOS P-state table
@@ -21139,33 +21144,40 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             // Maxwell/Pascal CPU-RM capability replies observed on a Quadro P2000 (GP106,
-            // 580.196.07): the GV100 REA tables answer NOT_SUPPORTED for these, which makes
-            // libGL fall back to a non-renderable framebuffer configuration. [T]
+            // 10de:1c30) and GeForce GTX 1070 (GP104, 10de:1b81) under stock 580.196.x.
+            // GV100 and unobserved chips keep the REA NOT_SUPPORTED replies. [T]
             ctrl_ext3::CMD_GR12_1206 if gpu.maxwell_pascal_chip().is_some() => {
-                const ZCULL_INFO: [u8; 40] = [
-                    0x80, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
-                    0x14, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x80, 0x04,
-                    0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
-                    0x00,
-                ];
-                if params.len() < ZCULL_INFO.len() {
+                let zcull: [u32; 10] = match gpu.pci_device_id {
+                    0x1c30_10de => [
+                        0x80, 0x20, 0x800, 0x1400, 0x40, 0xc0, 0x480, 0x10, 0x80, 0x40,
+                    ],
+                    0x1b81_10de => [
+                        0xf0, 0x20, 0xc00, 0x1400, 0x60, 0xc0, 0x480, 0x10, 0xf0, 0x40,
+                    ],
+                    _ => return status::NOT_SUPPORTED,
+                };
+                if params.len() < 40 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                copy_block(&mut params[..ZCULL_INFO.len()], &ZCULL_INFO);
+                for (word, value) in zcull.into_iter().enumerate() {
+                    put(params, 4 * word, value);
+                }
                 status::OK
             }
             ctrl_ext3::CMD_FB_1320 if gpu.maxwell_pascal_chip().is_some() => {
                 if params.len() < 0x388 {
                     return status::INVALID_PARAM_STRUCT;
                 }
+                let (word08, limit, windows) = match gpu.pci_device_id {
+                    0x1c30_10de => (0, 0x1_3b67_ffffu64, 5),
+                    0x1b81_10de => (0x0064_0000, 0x1_fab0_ffffu64, 8),
+                    _ => return status::NOT_SUPPORTED,
+                };
                 clear(params);
                 put(params, 0, 1);
-                // Stock GP106 reports this FB-region/window limit (5.04 GiB FB aperture
-                // below the top reserved range), independent of the probed usable VRAM end. [T]
-                let limit = 0x1_3b67_ffffu64;
-                let _ = gpu.video;
+                put(params, 8, word08);
                 put_quad(params, 0x10, limit);
-                put(params, 0x20, 5);
+                put(params, 0x20, windows);
                 params[0x24] = 1;
                 params[0x25] = 1;
                 const WINDOW_FILL: [u8; 0x12] = [1; 0x12];
@@ -21191,7 +21203,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x801707 `NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES`: stock
             // GP106 answers the GR ZCULL context (engineId 8) with 4 KiB alignment
-            // and 0x50400 bytes; libGL asks for it before binding the ZCULL context. [T]
+            // and 0x50400 bytes; GP104 (GTX 1070) answers 0x78600 bytes. [T]
             ctrl_ext5::CMD_DEV_FIFO17_1707 if gpu.maxwell_pascal_chip().is_some() => {
                 if params.len() < 12 {
                     return status::INVALID_PARAM_STRUCT;
@@ -21199,8 +21211,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if get(params, 0) != 8 {
                     return status::NOT_SUPPORTED;
                 }
+                let size = match gpu.pci_device_id {
+                    0x1c30_10de => 0x0005_0400,
+                    0x1b81_10de => 0x0007_8600,
+                    _ => return status::NOT_SUPPORTED,
+                };
                 put(params, 4, 0x1000);
-                put(params, 8, 0x0005_0400);
+                put(params, 8, size);
                 status::OK
             }
             // 0x20803d07: stock GP106 answers 1 (the GV100 REA table answers 0). [T]

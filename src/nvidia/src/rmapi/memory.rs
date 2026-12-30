@@ -15602,6 +15602,65 @@ pub(super) mod tests {
         );
     }
 
+    /// `GpuFacts` maps every pre-Turing chip — Maxwell GM107/GM204, Pascal
+    /// GP100/GP104/GP106/GP107/GP108, and GV100 — onto the same legacy
+    /// `memmgrAllocHal_GM107` path. The observed P2000 captures prove the GP106 fixture;
+    /// the other chips exercise the same stock allocator path from their arch predicates.
+    #[test]
+    fn legacy_cbc_compression_grants_stock_kinds_on_every_pre_turing_chip() {
+        for (name, boot0, pci) in [
+            ("GM107", 0x1170_00a2u32, 0x1391_10deu32),
+            ("GM204", 0x1240_00a1, 0x13c2_10de),
+            ("GP100", 0x1300_00a1, 0x15f8_10de),
+            ("GP104", 0x1340_00a1, 0x1b81_10de),
+            ("GP106", 0x1360_00a1, 0x1c30_10de),
+            ("GP107", 0x1370_00a1, 0x1cba_10de),
+            ("GP108", 0x1380_00a1, 0x1d01_10de),
+            ("GV100", 0x1400_00a1, 0x1db5_10de),
+        ] {
+            let facts = crate::rmapi::gpu::GpuFacts::new(boot0, pci, 0, 0xa1);
+            assert!(!facts.turing_plus(), "{name} must stay on the legacy path");
+
+            let mut color = Params::read(&[0u8; 0x90]);
+            color.size = 0x0040_0000;
+            color.kind = 0;
+            color.attr = 0x0002_1000;
+            assert!(
+                resources_for_arch(
+                    &mut color,
+                    Space::Framebuffer,
+                    facts.turing_plus(),
+                    PageGeometry::V2_DEFAULT,
+                    false
+                )
+                    .is_ok(),
+                "{name} color"
+            );
+            assert_eq!(color.format, 0xdb, "{name} color");
+            assert_eq!((color.attr >> 12) & 3, 1, "{name} color");
+            assert_eq!(color.attr2 & 3, 2, "{name} color");
+
+            let mut depth = Params::read(&[0u8; 0x90]);
+            depth.size = 0x0040_0000;
+            depth.kind = 1;
+            depth.attr = 0x0022_2004;
+            assert!(
+                resources_for_arch(
+                    &mut depth,
+                    Space::Framebuffer,
+                    facts.turing_plus(),
+                    PageGeometry::V2_DEFAULT,
+                    false
+                )
+                    .is_ok(),
+                "{name} depth"
+            );
+            assert_eq!(depth.format, 0x17, "{name} depth");
+            assert_eq!((depth.attr >> 12) & 3, 1, "{name} depth");
+            assert_eq!(depth.attr2 & 3, 2, "{name} depth");
+        }
+    }
+
     #[test]
     fn legacy_cbc_compression_grants_stock_kinds_and_zbc() {
         let mut color = Params::read(&[0u8; 0x90]);

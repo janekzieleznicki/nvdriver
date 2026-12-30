@@ -40633,6 +40633,270 @@ fn brand_caps_follow_the_device_id_and_the_branding_registers() {
     assert_eq!(ask(0x1620_00a1, 0x1e30, 0x129e, [0, 0, Q, 0]), 0);
 }
 
+/// Per-architecture fixtures for the Maxwell/Pascal CPU-RM controls. The P2000 capture
+/// established the GP106 replies; the other chips exercise the shared Maxwell/Pascal
+/// handlers and their arch-specific PCE/CE branches, while GV100 keeps its REA answers.
+#[test]
+fn maxwell_pascal_cpu_rm_controls_arch_fixtures() {
+    struct Fixture {
+        name: &'static str,
+        boot0: u32,
+        pci: u32,
+        pce_masks: [u32; 4],
+        ce_caps: Option<[u32; 3]>,
+    }
+    for fixture in [
+        Fixture {
+            name: "GM107",
+            boot0: 0x1170_00a2,
+            pci: 0x1391_10de,
+            pce_masks: [0x1, 0x2, 0x4, 0],
+            ce_caps: Some([0x0360, 0x0360, 0x0361]),
+        },
+        Fixture {
+            name: "GM204",
+            boot0: 0x1240_00a1,
+            pci: 0x13c2_10de,
+            pce_masks: [0x1, 0x2, 0x4, 0],
+            ce_caps: Some([0x0360, 0x0360, 0x0361]),
+        },
+        Fixture {
+            name: "GP100",
+            boot0: 0x1300_00a1,
+            pci: 0x15f8_10de,
+            pce_masks: [0x1, 0x2, 0x4, 0x8],
+            ce_caps: Some([0x0364, 0x0368, 0x0361]),
+        },
+        Fixture {
+            name: "GP104 (GTX 1070)",
+            boot0: 0x1340_00a1,
+            pci: 0x1b81_10de,
+            pce_masks: [0x1, 0x1, 0x2, 0x4],
+            ce_caps: Some([0x03e3, 0x03e3, 0x03e0]),
+        },
+        Fixture {
+            name: "GP106 (P2000)",
+            boot0: 0x1360_00a1,
+            pci: 0x1c30_10de,
+            pce_masks: [0x1, 0x1, 0x2, 0x4],
+            ce_caps: Some([0x03e3, 0x03e3, 0x03e0]),
+        },
+        Fixture {
+            name: "GP107",
+            boot0: 0x1370_00a1,
+            pci: 0x1cba_10de,
+            pce_masks: [0x1, 0x1, 0x2, 0x4],
+            ce_caps: Some([0x03e3, 0x03e1, 0x03e0]),
+        },
+        Fixture {
+            name: "GP108",
+            boot0: 0x1380_00a1,
+            pci: 0x1d01_10de,
+            pce_masks: [0x1, 0x1, 0x2, 0x4],
+            ce_caps: Some([0x03e3, 0x03e1, 0x03e0]),
+        },
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(fixture.boot0, fixture.pci);
+        let arch = gpu.facts().arch();
+        gpu.facts().ce = CeState::Loaded(if arch[0] == 0x140 {
+            CeMapping::from_present_mask(0x0f, 0)
+        } else {
+            CeMapping::default_for_arch(arch).unwrap()
+        });
+        gpu.facts().display_fuse =
+            Some(super::providers::class_db::DisplayFuse { jtag: 0xa, fuse: 0 });
+        let device = gpu.device;
+        let subdevice = gpu.subdevice;
+        let (rc, zbc) = gpu.alloc_object(subdevice, CLASS_GF100_ZBC_CLEAR, &[]);
+        assert_eq!(rc, 0, "{} zbc object", fixture.name);
+        let (rc, disp_obj) = gpu.alloc_object(device, 0x73, &[]);
+        assert_eq!(rc, 0, "{} display object", fixture.name);
+
+        for (lce, expected) in fixture.pce_masks.into_iter().enumerate() {
+            let mut params = std::vec![0u8; 8];
+            params[..4].copy_from_slice(&(9 + lce as u32).to_le_bytes());
+            let rc = gpu.control(super::ctrl_ext3::CMD_CE_2A02, &mut params);
+            if expected == 0 {
+                assert_eq!(rc, status::NOT_SUPPORTED.0, "{} PCE {lce}", fixture.name);
+            } else {
+                assert_eq!(rc, 0, "{} PCE {lce}", fixture.name);
+                assert_eq!(word(&params, 4), expected, "{} PCE {lce}", fixture.name);
+            }
+        }
+
+        for (engine, expected) in [
+            (9u32, fixture.ce_caps.map(|c| c[0])),
+            // GM107 has only two copy engines; stock refuses engine 10.
+            (
+                10,
+                if fixture.name == "GM107" {
+                    None
+                } else {
+                    fixture.ce_caps.map(|c| c[1])
+                },
+            ),
+            (11, fixture.ce_caps.map(|c| c[2])),
+        ] {
+            let mut ce_caps = std::vec![0u8; 8];
+            ce_caps[..4].copy_from_slice(&engine.to_le_bytes());
+            let rc = gpu.control(super::ctrl_ext6::CMD_CE_2A03, &mut ce_caps);
+            match expected {
+                Some(expected) => {
+                    assert_eq!(rc, 0, "{} CE caps {engine}", fixture.name);
+                    assert_eq!(
+                        word(&ce_caps, 4),
+                        expected,
+                        "{} CE caps {engine}",
+                        fixture.name
+                    );
+                }
+                None => assert_eq!(
+                    rc,
+                    status::NOT_SUPPORTED.0,
+                    "{} CE caps {engine}",
+                    fixture.name
+                ),
+            }
+        }
+
+        let mut cache = std::vec![0xffu8; 16];
+        assert_eq!(gpu.control(CMD_FB_GET_GPU_CACHE_INFO, &mut cache), 0);
+        let cache_l2 = if fixture.ce_caps.is_some() { 0 } else { 1 };
+        assert_eq!(word(&cache, 4), cache_l2, "{} cache info", fixture.name);
+
+        // Maxwell/Pascal take the observed handlers; GV100 keeps its existing REA replies.
+        // The ZCULL, FB-region and ZCULL-context replies are board-layout specific, so
+        // only the two stock-captured boards enable them.
+        let observed_board = matches!(fixture.pci, 0x1b81_10de | 0x1c30_10de);
+        macro_rules! check {
+            ($label:expr, $object:expr, $cmd:expr, $params:expr, $maxwell:expr, $gv100:expr) => {{
+                let rc = gpu.control_on($object, $cmd, &mut $params);
+                let expected = if fixture.ce_caps.is_some() {
+                    $maxwell
+                } else {
+                    $gv100
+                };
+                assert_eq!(rc, expected, "{} {}", fixture.name, $label);
+            }};
+        }
+        let mut timestamp = std::vec![0u8; 8];
+        check!(
+            "SUBDEV_0403",
+            subdevice,
+            super::ctrl_ext7::CMD_SUBDEV_0403,
+            timestamp,
+            status::NOT_SUPPORTED.0,
+            status::NOT_SUPPORTED.0
+        );
+        let mut zcull = std::vec![0xa5u8; 40];
+        let board_status = if observed_board {
+            0
+        } else {
+            status::NOT_SUPPORTED.0
+        };
+        check!(
+            "GR12_1206",
+            subdevice,
+            super::ctrl_ext3::CMD_GR12_1206,
+            zcull,
+            board_status,
+            status::NOT_SUPPORTED.0
+        );
+        if fixture.pci == 0x1b81_10de {
+            assert_eq!(
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(|i| word(&zcull, 4 * i)),
+                [0xf0, 0x20, 0xc00, 0x1400, 0x60, 0xc0, 0x480, 0x10, 0xf0, 0x40]
+            );
+        }
+        let mut fb = std::vec![0xa5u8; 0x388];
+        check!(
+            "FB_1320",
+            subdevice,
+            super::ctrl_ext3::CMD_FB_1320,
+            fb,
+            board_status,
+            status::NOT_SUPPORTED.0
+        );
+        if fixture.pci == 0x1b81_10de {
+            assert_eq!(word(&fb, 0x08), 0x0064_0000);
+            assert_eq!(word(&fb, 0x10), 0xfab0_ffff);
+            assert_eq!(word(&fb, 0x14), 1);
+            assert_eq!(word(&fb, 0x20), 8);
+        }
+        let mut engine = std::vec![0u8; 144];
+        check!(
+            "GPU_0147",
+            subdevice,
+            super::ctrl_ext3::CMD_GPU_0147,
+            engine,
+            0,
+            status::INVALID_ARGUMENT.0
+        );
+        let mut fifo = std::vec![0u8; 12];
+        fifo[..4].copy_from_slice(&8u32.to_le_bytes());
+        check!(
+            "FIFO17_1707",
+            device,
+            super::ctrl_ext5::CMD_DEV_FIFO17_1707,
+            fifo,
+            board_status,
+            status::NOT_SUPPORTED.0
+        );
+        if fixture.pci == 0x1b81_10de {
+            assert_eq!(word(&fifo, 4), 0x1000);
+            assert_eq!(word(&fifo, 8), 0x0007_8600);
+        }
+        let mut one = std::vec![0xa5u8; 1];
+        check!(
+            "SUBDEV_3D07",
+            subdevice,
+            super::ctrl_ext7::CMD_SUBDEV_3D07,
+            one,
+            0,
+            0
+        );
+        let mut bind = std::vec![0xa5u8; 24];
+        check!(
+            "GR_1208",
+            subdevice,
+            super::ctrl_ext6::CMD_GR_1208,
+            bind,
+            0,
+            status::NOT_SUPPORTED.0
+        );
+        let mut size = std::vec![0u8; 12];
+        size[8..12].copy_from_slice(&1u32.to_le_bytes());
+        check!(
+            "CLS_9096_0106",
+            zbc,
+            super::ctrl_ext10::CMD_CLS_9096_0106,
+            size,
+            0,
+            status::NOT_SUPPORTED.0
+        );
+        let mut entry = std::vec![0xa5u8; 56];
+        entry[44..48].copy_from_slice(&1u32.to_le_bytes());
+        entry[52..56].copy_from_slice(&1u32.to_le_bytes());
+        check!(
+            "CLS_9096_0107",
+            zbc,
+            super::ctrl_ext10::CMD_CLS_9096_0107,
+            entry,
+            0,
+            status::NOT_SUPPORTED.0
+        );
+        let mut disp_caps = std::vec![0xa5u8; 2];
+        check!(
+            "DISP73_0101",
+            disp_obj,
+            super::ctrl_ext9::CMD_DISP73_0101,
+            disp_caps,
+            0,
+            0
+        );
+    }
+}
+
 /// Byte 18 bit 7 is bIsVgx in 580.178.04 `_nv032908rm`, populated from BAR0 0x21510 bit 0
 /// by the pre-GSP branding fuse path. The P40, GTX 1080 Ti, and P106-090 observed tables are
 /// reproduced from attach facts; a missing/failed read and exceptional GP100 IDs clear it.

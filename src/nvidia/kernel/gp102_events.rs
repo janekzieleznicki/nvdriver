@@ -847,7 +847,10 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
         0
     };
     let owned_stall = if want & mode::GR_STALL != 0 {
-        routing.gr_stall_mask()
+        // PFIFO (bit 8) shares the stall tree: PBDMA SW-method dispatches and
+        // runlist events must reach service_gpu_interrupts() so the IRQ thread
+        // retires PBDMA method slots before clearing the PBDMA interrupt.
+        routing.gr_stall_mask() | (1 << 8)
     } else {
         0
     };

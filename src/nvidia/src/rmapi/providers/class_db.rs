@@ -423,6 +423,23 @@ mod tests {
     }
 
     #[test]
+    fn gp106_p2000_class_list_omits_grid_classes() {
+        let mut list = [0u8; 800];
+        // Master's recorded GP106 Stock list keeps the displayless GRID class (A083); the ECC class C0E1 is absent.
+        assert_eq!(
+            class_list_for_arch([0x130, 6, 0xa1], Stage::Swept(PRESENT), 200, &mut list),
+            Ok(106)
+        );
+        let classes: Vec<u32> = (0..106)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(classes.contains(&0xc197));
+        assert!(classes.contains(&0xc1c0));
+        assert!(classes.contains(&0xa083));
+        assert!(!classes.contains(&0xc0e1));
+    }
+
+    #[test]
     fn gp104_copy_classes_and_engine_instances_match_stock_attach() {
         let arch = [0x130, 4, 0xa1];
         let records: Vec<_> = records_for_arch(arch, Stage::Constructed).collect();

@@ -496,6 +496,39 @@ fn resources_for_arch(
     // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
     // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
     let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
+    let block_linear = (params.attr >> 16) & 3 == 2;
+    // Pre-Turing (Maxwell/Pascal/Volta) `memmgrAllocHal_GM107` grants CBC compression for
+    // block-linear framebuffer surfaces when COMPR_ANY/REQUIRED is requested. Stock
+    // 580.196.07 on the Pascal P2000 returns COMPR_REQUIRED with C32_2CRA (0xdb) for color
+    // and S8Z24_2CZ (0x17) for depth, and ZBC preference 2. [T]
+    let legacy_z = if !turing_plus && matches!(params.kind, 1 | 16) && block_linear {
+        Some(choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?)
+    } else {
+        None
+    };
+    let legacy_compr_kind = if !turing_plus
+        && space == Space::Framebuffer
+        && !backing_is_system
+        && compr_req != 0
+        && block_linear
+        && page >= PAGE_64K
+    {
+        match legacy_z {
+            Some(0x11) => Some(0x17), // S8Z24 -> S8Z24_2CZ
+            Some(0x46) => Some(0x51), // Z24S8 -> Z24S8_2CZ
+            Some(0x01) => Some(0x36), // Z16 -> Z16_2CZ
+            Some(_) => None,
+            None if !matches!(params.kind, 1 | 16) => Some(0xdb), // C32_2CRA
+            None => None,
+        }
+    } else {
+        None
+    };
+    let legacy_kind = if turing_plus {
+        None
+    } else {
+        legacy_compr_kind.or(legacy_z)
+    };
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
     let effective_compr = if turing_plus
@@ -512,6 +545,8 @@ fn resources_for_arch(
         } else {
             compr_req
         }
+    } else if legacy_compr_kind.is_some() {
+        compr_req
     } else {
         0
     };
@@ -562,9 +597,9 @@ fn resources_for_arch(
                 _ => return Err(status::INVALID_ARGUMENT),
             }
         }
-    } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
-        choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus {
+    } else if let Some(kind) = legacy_kind {
+        kind
+    } else if turing_plus && !no_kind {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -584,8 +619,9 @@ fn resources_for_arch(
     // ZBC (`memmgrAllocHal_GM107`): compressible framebuffer surfaces prefer ZBC (2),
     // all other surfaces prefer no ZBC (1), unless ZBC_SKIP_ZBCREFCOUNT (attr2 bit 17) is set.
     if params.attr2 & 0x2_0000 == 0 {
-        let zbc = if space == Space::Framebuffer && is_turing_compressible_kind(params.format as u8)
-        {
+        let compressible = is_turing_compressible_kind(params.format as u8)
+            || matches!(params.format, 0x17 | 0x36 | 0x51 | 0xdb);
+        let zbc = if space == Space::Framebuffer && compressible {
             2 // NVOS32_ATTR2_ZBC_PREFER_ZBC
         } else {
             1 // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
@@ -15503,9 +15539,9 @@ pub(super) mod tests {
         // Invalid zspacking -> None
         assert_eq!(choose_legacy_z_kind(0x0012_0004), None);
 
-        // End-to-end resources_for_arch on pre-Turing: BLOCK_LINEAR DEPTH resolves to S8Z24 (0x11),
-        // PITCH DEPTH stays PITCH (0), BLOCK_LINEAR color stays GENERIC_16BX2 (0xfe), and invalid
-        // zspacking returns INVALID_ARGUMENT.
+        // End-to-end resources_for_arch on pre-Turing: BLOCK_LINEAR DEPTH with COMPR_REQUIRED
+        // resolves to S8Z24_2CZ (0x17), PITCH DEPTH stays PITCH (0), BLOCK_LINEAR color stays
+        // GENERIC_16BX2 (0xfe), and invalid zspacking returns INVALID_ARGUMENT.
         let mut depth_bl = Params::read(&[0u8; 0x90]);
         depth_bl.size = 0x0040_0000;
         depth_bl.kind = 1;
@@ -15518,7 +15554,9 @@ pub(super) mod tests {
             false
         )
         .is_ok());
-        assert_eq!(depth_bl.format, 0x11);
+        assert_eq!(depth_bl.format, 0x17);
+        assert_eq!((depth_bl.attr >> 12) & 3, 1);
+        assert_eq!(depth_bl.attr2 & 3, 2);
 
         let mut depth_pitch = Params::read(&[0u8; 0x90]);
         depth_pitch.size = 0x0040_0000;
@@ -15562,6 +15600,132 @@ pub(super) mod tests {
             ),
             Err(status::INVALID_ARGUMENT)
         );
+    }
+
+    /// `GpuFacts` maps every pre-Turing chip — Maxwell GM107/GM204, Pascal
+    /// GP100/GP104/GP106/GP107/GP108, and GV100 — onto the same legacy
+    /// `memmgrAllocHal_GM107` path. The observed P2000 captures prove the GP106 fixture;
+    /// the other chips exercise the same stock allocator path from their arch predicates.
+    #[test]
+    fn legacy_cbc_compression_grants_stock_kinds_on_every_pre_turing_chip() {
+        for (name, boot0, pci) in [
+            ("GM107", 0x1170_00a2u32, 0x1391_10deu32),
+            ("GM204", 0x1240_00a1, 0x13c2_10de),
+            ("GP100", 0x1300_00a1, 0x15f8_10de),
+            ("GP104", 0x1340_00a1, 0x1b81_10de),
+            ("GP106", 0x1360_00a1, 0x1c30_10de),
+            ("GP107", 0x1370_00a1, 0x1cba_10de),
+            ("GP108", 0x1380_00a1, 0x1d01_10de),
+            ("GV100", 0x1400_00a1, 0x1db5_10de),
+        ] {
+            let facts = crate::rmapi::gpu::GpuFacts::new(boot0, pci, 0, 0xa1);
+            assert!(!facts.turing_plus(), "{name} must stay on the legacy path");
+
+            let mut color = Params::read(&[0u8; 0x90]);
+            color.size = 0x0040_0000;
+            color.kind = 0;
+            color.attr = 0x0002_1000;
+            assert!(
+                resources_for_arch(
+                    &mut color,
+                    Space::Framebuffer,
+                    facts.turing_plus(),
+                    PageGeometry::V2_DEFAULT,
+                    false
+                )
+                .is_ok(),
+                "{name} color"
+            );
+            assert_eq!(color.format, 0xdb, "{name} color");
+            assert_eq!((color.attr >> 12) & 3, 1, "{name} color");
+            assert_eq!(color.attr2 & 3, 2, "{name} color");
+
+            let mut depth = Params::read(&[0u8; 0x90]);
+            depth.size = 0x0040_0000;
+            depth.kind = 1;
+            depth.attr = 0x0022_2004;
+            assert!(
+                resources_for_arch(
+                    &mut depth,
+                    Space::Framebuffer,
+                    facts.turing_plus(),
+                    PageGeometry::V2_DEFAULT,
+                    false
+                )
+                .is_ok(),
+                "{name} depth"
+            );
+            assert_eq!(depth.format, 0x17, "{name} depth");
+            assert_eq!((depth.attr >> 12) & 3, 1, "{name} depth");
+            assert_eq!(depth.attr2 & 3, 2, "{name} depth");
+        }
+    }
+
+    #[test]
+    fn legacy_cbc_compression_grants_stock_kinds_and_zbc() {
+        let mut color = Params::read(&[0u8; 0x90]);
+        color.size = 0x0040_0000;
+        color.kind = 0;
+        color.attr = 0x0002_1000;
+        assert!(resources_for_arch(
+            &mut color,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
+        assert_eq!(color.format, 0xdb);
+        assert_eq!((color.attr >> 12) & 3, 1);
+        assert_eq!(color.attr2 & 3, 2);
+
+        let mut depth = Params::read(&[0u8; 0x90]);
+        depth.size = 0x0040_0000;
+        depth.kind = 1;
+        depth.attr = 0x0022_2004;
+        assert!(resources_for_arch(
+            &mut depth,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
+        assert_eq!(depth.format, 0x17);
+        assert_eq!((depth.attr >> 12) & 3, 1);
+        assert_eq!(depth.attr2 & 3, 2);
+
+        let mut pitch = Params::read(&[0u8; 0x90]);
+        pitch.size = 0x0040_0000;
+        pitch.kind = 1;
+        pitch.attr = 0x0020_2004;
+        assert!(resources_for_arch(
+            &mut pitch,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
+        assert_eq!(pitch.format, 0);
+        assert_eq!((pitch.attr >> 12) & 3, 0);
+        assert_eq!(pitch.attr2 & 3, 1);
+
+        let mut color_pitch = Params::read(&[0u8; 0x90]);
+        color_pitch.size = 0x0040_0000;
+        color_pitch.kind = 0;
+        color_pitch.attr = 0x0000_1000;
+        assert!(resources_for_arch(
+            &mut color_pitch,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
+        assert_eq!(color_pitch.format, 0);
+        assert_eq!((color_pitch.attr >> 12) & 3, 0);
+        assert_eq!(color_pitch.attr2 & 3, 1);
     }
 
     #[test]

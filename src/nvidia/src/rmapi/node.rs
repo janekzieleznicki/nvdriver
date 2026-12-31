@@ -3006,10 +3006,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        let turing_plus = self
-            .gpus
-            .facts_mut(gpu)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let turing_plus = self.gpus.facts_mut(gpu).is_some_and(|f| f.turing_plus());
         // Checked before the VA reservation and the engine call: an empty backing (a compute
         // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
         if let Backing::Video { pte_kind, .. } = backing

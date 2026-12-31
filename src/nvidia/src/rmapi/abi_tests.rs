@@ -427,6 +427,136 @@ fn gpu_id_info_of_a_lone_gsp_gpu() {
 }
 
 #[test]
+fn gp106_p2000_id_info_sets_bit4_and_invalid_gpu_count() {
+    use crate::rmapi::client::{self, SystemView};
+    use crate::rmapi::gpu::GpuFacts;
+    use crate::rmapi::system::{Gpu, GpuTable};
+    use nv_rs_abi::{CardInfo, PciInfo};
+
+    let facts = GpuFacts::new(0x1360_00a1, 0x1c30_10de, 0, 0xa1);
+    assert_eq!(facts.props.byte_table[0x25], 1);
+    assert_eq!(facts.props.byte_table[0x0c], 0);
+    let other = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
+    assert_eq!(other.props.byte_table[0x25], 0);
+    assert_eq!(other.props.byte_table[0x0c], 0);
+    let other_pascal = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    assert_eq!(other_pascal.props.byte_table[0x25], 0);
+
+    let mut table = GpuTable::new();
+    let card = CardInfo {
+        valid: 0,
+        pci_info: PciInfo {
+            domain: 0,
+            bus: 0xd,
+            slot: 0,
+            function: 0,
+            vendor_id: 0x10de,
+            device_id: 0x1c30,
+        },
+        gpu_id: 0xd00,
+        interrupt_line: 0,
+        reg_address: 0,
+        reg_size: 0,
+        fb_address: 0,
+        fb_size: 0,
+        minor_number: 0,
+        dev_name: [0; 10],
+    };
+    table
+        .add(Gpu {
+            card,
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(facts),
+            opens: 0,
+        })
+        .unwrap();
+    table.open(0).unwrap();
+    let attached = table.attached(0).unwrap();
+    assert_eq!(attached.sli_status, 0x1);
+    assert_eq!(attached.flags.word(), 0x10);
+    let mut block = [0u8; 32];
+    block[0..4].copy_from_slice(&0xd00u32.to_le_bytes());
+    assert_eq!(
+        client::id_info_v2(&table, &mut block),
+        crate::rmapi::status::OK
+    );
+    assert_eq!(u32::from_le_bytes(block[4..8].try_into().unwrap()), 0x10);
+    assert_eq!(u32::from_le_bytes(block[16..20].try_into().unwrap()), 0x1);
+}
+
+/// GP106 scope is chip-wide, not P2000-only: every GP106 device id carries the byte-table
+/// bit and the lone-GPU SLI/ID-info replies, while other Maxwell/Pascal/Volta chips keep
+/// their stock values.
+#[test]
+fn gp106_id_info_scope_is_chip_wide() {
+    use crate::rmapi::client::{self, SystemView};
+    use crate::rmapi::gpu::GpuFacts;
+    use crate::rmapi::system::{Gpu, GpuTable};
+    use nv_rs_abi::{CardInfo, PciInfo};
+
+    for device_id in [0x1c02u16, 0x1c07, 0x1c30] {
+        let facts = GpuFacts::new(0x1360_00a1, (u32::from(device_id) << 16) | 0x10de, 0, 0xa1);
+        assert_eq!(facts.props.byte_table[0x25], 1, "GP106 {device_id:#06x}");
+        assert_eq!(facts.props.byte_table[0x0c], 0, "GP106 {device_id:#06x}");
+
+        let mut table = GpuTable::new();
+        let card = CardInfo {
+            valid: 0,
+            pci_info: PciInfo {
+                domain: 0,
+                bus: 0xd,
+                slot: 0,
+                function: 0,
+                vendor_id: 0x10de,
+                device_id,
+            },
+            gpu_id: 0xd00,
+            interrupt_line: 0,
+            reg_address: 0,
+            reg_size: 0,
+            fb_address: 0,
+            fb_size: 0,
+            minor_number: 0,
+            dev_name: [0; 10],
+        };
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            })
+            .unwrap();
+        table.open(0).unwrap();
+        let attached = table.attached(0).unwrap();
+        assert_eq!(attached.sli_status, 0x1, "GP106 {device_id:#06x} SLI");
+        assert_eq!(attached.flags.word(), 0x10, "GP106 {device_id:#06x} flags");
+        let mut block = [0u8; 32];
+        block[0..4].copy_from_slice(&0xd00u32.to_le_bytes());
+        assert_eq!(
+            client::id_info_v2(&table, &mut block),
+            crate::rmapi::status::OK
+        );
+        assert_eq!(u32::from_le_bytes(block[4..8].try_into().unwrap()), 0x10);
+        assert_eq!(u32::from_le_bytes(block[16..20].try_into().unwrap()), 0x1);
+    }
+
+    for (name, boot0, pci) in [
+        ("GP104", 0x1340_00a1u32, 0x1b81_10deu32),
+        ("GP102", 0x1320_00a1, 0x1b06_10de),
+        ("GV100", 0x1400_00a1, 0x1db5_10de),
+    ] {
+        let facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+        assert_eq!(facts.props.byte_table[0x25], 0, "{name} byte table");
+        assert_eq!(facts.props.byte_table[0x0c], 0, "{name} byte table 0x0c");
+    }
+}
+
+#[test]
 fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
     // [O] stock 580.178.04 on the AD106M laptop (R13): gpuFlags 0x5 (IN_USE | MOBILE) in 0x202 and 0x205.
     // MOBILE is `bIsMobile` of the GSP-RM static config (`PDB_PROP_GPU_IS_MOBILE`, GPU+0x94c).

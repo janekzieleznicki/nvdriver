@@ -4296,6 +4296,17 @@ impl GpuFacts {
     pub fn is_pascal(&self) -> bool {
         self.arch()[0] == 0x130
     }
+    #[allow(dead_code)]
+    fn has_gp107_four_copy_engines(&self) -> bool {
+        matches!(
+            self.pci_device_id,
+            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1cb6_10de
+        ) && matches!(self.arch(), [0x130, 7, _])
+    }
+    #[allow(dead_code)]
+    fn gp107_copy_report_ready(&self) -> bool {
+        self.display_fuse.is_some() && self.ce != CeState::NotLoaded
+    }
     /// ECC is on, and only the DRAM error counters are read: on Pascal nothing reads the counters of the graphics
     /// memories and of L2, so their counts are not known (stock divergence SD-148).
     fn counts_dram_ecc_only(&self) -> bool {

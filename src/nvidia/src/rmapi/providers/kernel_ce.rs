@@ -533,6 +533,55 @@ pub fn engines_v1(
     status::OK
 }
 
+/// Engine list returned by the NVIDIA driver on the Quadro P2000 Mobile, GTX 1050 Ti and Quadro P620.
+#[allow(dead_code)]
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool) -> NvStatus {
+    const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = ENGINES.len() - usize::from(!encoder_ready);
+    crate::le::set::u32(params, 0, count as u32);
+    for (index, &engine) in ENGINES
+        .iter()
+        .filter(|&&engine| encoder_ready || engine != 0x1b)
+        .enumerate()
+    {
+        crate::le::idx::put_u32(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
+// Stock 580.196.07 on 10de:1b06: https://github.com/nvdriver/nvdriver/issues/371.
+#[allow(dead_code)]
+pub(crate) fn gtx_1080_ti_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 10] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    crate::le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        crate::le::idx::put_u32_opaque(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
+// Stock 580.178.04 on a P106-100 (10de:1c07): no 0x13 or 0x1b, recorded with dcr000's
+// CE caps shim on nvdriver/nvdriver#358. The GTX 1070 (10de:1b81) returned the same list
+// as the GTX 1080 Ti above, so it uses `gtx_1080_ti_engines`.
+#[allow(dead_code)]
+pub(crate) fn p106_100_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 7] = [1, 9, 10, 11, 12, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    crate::le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        crate::le::idx::put_u32_opaque(params, 4 + index * 4, engine);
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

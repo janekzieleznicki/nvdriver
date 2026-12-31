@@ -284,20 +284,26 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex, except in `MovePages::get`.
 pub struct KernelOs;
 
+/// The BAR1 offset of `[offset, offset + length)` under the Pascal root, which maps VRAM
+/// identity over `[0, 252 MiB)`, below the USERD pool window.
+#[cfg(not(nv_rs_edu_guest))]
+fn pascal_bar1_offset(offset: u64, length: u64) -> Result<u64, NvStatus> {
+    nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
+        offset,
+        length,
+        0,
+        crate::rmapi_engine::PASCAL_BAR1_IDENTITY_BYTES,
+    )
+    .ok_or(status::NOT_SUPPORTED)
+}
+
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
 /// byte offset, or a channel USERD offset), refusing requests outside the identity window.
 fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatus> {
     #[cfg(not(nv_rs_edu_guest))]
     {
         if super::pascal_userd_bar1_active(gpu) {
-            // The Pascal BAR1 table maps VRAM identity below the USERD pool window.
-            if offset
-                .checked_add(length)
-                .is_none_or(|end| end > crate::rmapi_engine::PASCAL_BAR1_IDENTITY_BYTES)
-            {
-                return Err(status::NOT_SUPPORTED);
-            }
-            return Ok(offset);
+            return pascal_bar1_offset(offset, length);
         }
         if super::bar1_identity_unmapped(gpu) {
             // The failed runtime BAR1 setup has no framebuffer identity mapping.
@@ -387,14 +393,7 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
                 .checked_add(1)
                 .ok_or(status::INVALID_ARGUMENT)?;
             if pascal {
-                // The Pascal root maps [0, 252 MiB) identity to VRAM.
-                if ext
-                    .base
-                    .checked_add(seg_len)
-                    .is_none_or(|end| end > crate::rmapi_engine::PASCAL_BAR1_IDENTITY_BYTES)
-                {
-                    return Err(status::NOT_SUPPORTED);
-                }
+                pascal_bar1_offset(ext.base, seg_len)?;
                 continue;
             }
             if use_gsp_window

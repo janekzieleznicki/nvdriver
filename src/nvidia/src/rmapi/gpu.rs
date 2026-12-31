@@ -4176,7 +4176,7 @@ impl GpuFacts {
     /// Whether the GPU uses the Turing+ memory kinds (Maxwell/Pascal/Volta, including GV100,
     /// stay on the legacy pre-Turing paths).
     pub fn turing_plus(&self) -> bool {
-        !self.is_gv100() && self.arch()[0] >= 0x160
+        self.uses_gsp_rm()
     }
     /// MCLK (kHz) reported for a virtual P-state (`0x2080a026`): the VBIOS P0 rating until a
     /// live sample arrives, then that rating (or the architecture default), unless the live
@@ -15844,11 +15844,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         let (region, turing_plus, geom) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => (
-                facts.video,
-                !facts.is_gv100() && facts.arch()[0] >= 0x160,
-                facts.page_geometry(),
-            ),
+            Some(facts) if facts.boot0 != 0 => {
+                (facts.video, facts.turing_plus(), facts.page_geometry())
+            }
             _ => (None, false, memory::PageGeometry::V2_DEFAULT),
         };
         let Some(region) = region else {
@@ -16027,7 +16025,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
-                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+                (f.turing_plus(), f.page_geometry())
             });
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
@@ -16248,7 +16246,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
-                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+                (f.turing_plus(), f.page_geometry())
             });
         let target_space_pdb =
             self.classes

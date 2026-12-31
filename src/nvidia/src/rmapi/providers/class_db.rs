@@ -207,13 +207,10 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
         [0x130, 8, _] => 0,
         _ => 3,
     };
-    let gp106 = matches!(arch, [0x130, 6, _]);
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX
             && *engine != ENGINE_INVALID
             && !(encoders..3).contains(&engine.wrapping_sub(ENGINE_NVENC))
-            // GP106 (P2000) stock class list omits the GRID-only A083 and C0E1.
-            && !(gp106 && matches!(*class, 0xa083 | 0xc0e1))
             && !stage.removed(*engine)
     })
 }
@@ -428,16 +425,17 @@ mod tests {
     #[test]
     fn gp106_p2000_class_list_omits_grid_classes() {
         let mut list = [0u8; 800];
+        // Master's recorded GP106 Stock list keeps the displayless GRID class (A083); the ECC class C0E1 is absent.
         assert_eq!(
             class_list_for_arch([0x130, 6, 0xa1], Stage::Swept(PRESENT), 200, &mut list),
-            Ok(105)
+            Ok(106)
         );
-        let classes: Vec<u32> = (0..105)
+        let classes: Vec<u32> = (0..106)
             .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
             .collect();
         assert!(classes.contains(&0xc197));
         assert!(classes.contains(&0xc1c0));
-        assert!(!classes.contains(&0xa083));
+        assert!(classes.contains(&0xa083));
         assert!(!classes.contains(&0xc0e1));
     }
 

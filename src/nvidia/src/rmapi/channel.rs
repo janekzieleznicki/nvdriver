@@ -4413,10 +4413,7 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        if result == status::OK
-            && mmu_v1_chip.is_none()
-            && !engine.uses_pascal_runtime_ramfc(gpu)
-        {
+        if result == status::OK && mmu_v1_chip.is_none() && !engine.uses_pascal_runtime_ramfc(gpu) {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -5722,15 +5719,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, group_handle) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if group.gpu != gpu
-            || !self.objects.iter().flatten().any(|object| {
-                object.client == client
-                    && is_gr_class(object.class)
-                    && self
-                        .channel(client, object.channel)
-                        .is_some_and(|channel| channel.group == group.handle)
-            })
-        {
+        if group.gpu != gpu {
             return status::INVALID_OBJECT;
         }
         if flags & 2 != 0 {

@@ -15633,7 +15633,7 @@ pub(super) mod tests {
                     PageGeometry::V2_DEFAULT,
                     false
                 )
-                    .is_ok(),
+                .is_ok(),
                 "{name} color"
             );
             assert_eq!(color.format, 0xdb, "{name} color");
@@ -15652,7 +15652,7 @@ pub(super) mod tests {
                     PageGeometry::V2_DEFAULT,
                     false
                 )
-                    .is_ok(),
+                .is_ok(),
                 "{name} depth"
             );
             assert_eq!(depth.format, 0x17, "{name} depth");

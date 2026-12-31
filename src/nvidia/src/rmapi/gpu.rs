@@ -8021,6 +8021,8 @@ struct SpaceEntry {
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
     directory: Option<PageDir>,
+    /// Maxwell MMU v1 spaces keep the native-root refusal in page-directory resolution.
+    mmu_v1: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13390,6 +13392,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             space_id: src.space_id,
             space: src.space,
             directory: src.directory,
+            mmu_v1: src.mmu_v1,
         }) {
             Ok(()) => status::OK,
             Err(st) => st,
@@ -13520,8 +13523,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 return Ok(Some((dir_gpu, dir)));
             }
             let space_entry = self.find_space_entry(client, va_space_handle);
-            match space_entry.map(|entry| (entry.space_id, entry.space)) {
-                Some((space_id, Constructed::DeviceDefault(_))) => {
+            match space_entry.map(|entry| (entry.space_id, entry.space, entry.mmu_v1)) {
+                Some((space_id, Constructed::DeviceDefault(_), _)) => {
                     let alias_dev = self.ancestor_device(client, va_space_handle);
                     if let Some(caller_dev) = device_default {
                         if space_id != caller_dev.default_space_id
@@ -13533,16 +13536,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                         return Err(status::INVALID_ARGUMENT);
                     }
                 }
-                Some((_, Constructed::New(space))) => {
-                    // Pre-GSP bare-metal RM manages one native page directory per VA space
-                    // (`LiveEngine::ensure_native_space_pdb`, P0-3). libEGL_nvidia allocates
-                    // an internally owned GPU_NEW FERMI_VASPACE_A (0x90f1) and binds
-                    // 0x70/0x50a0 handles to it without a SplitVAS PDB; `Bound::va_space`
-                    // marks it `native_default_root` so first use allocates and records that
-                    // per-space root instead of sharing the GPU default root. GSP-RM
-                    // (Turing+) spaces keep the flag false and still require a registered
-                    // directory.
-                    if !space.native_default_root {
+                Some((_, Constructed::New(space), mmu_v1)) => {
+                    // A non-externally-owned space has no directory committed by its owner:
+                    // like stock's pre-SplitVAS path, map it through the device default
+                    // directory. An externally owned space must have one committed first.
+                    // Maxwell's MMU v1 keeps its native-root refusal.
+                    if space.externally_owned || mmu_v1 {
                         return Err(status::OBJECT_NOT_FOUND);
                     }
                 }
@@ -15602,6 +15601,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             space_id,
             space,
             directory: None,
+            mmu_v1: format == MmuFormat::Ver1,
         }) {
             return st;
         }
@@ -21164,7 +21164,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            ctrl_ext3::CMD_FB_1320 if gpu.maxwell_pascal_chip().is_some() => {
+            ctrl_ext3::CMD_FB_1320 if matches!(gpu.pci_device_id, 0x1c30_10de | 0x1b81_10de) => {
                 if params.len() < 0x388 {
                     return status::INVALID_PARAM_STRUCT;
                 }
@@ -23013,6 +23013,7 @@ mod waiter_tests {
                 space_id: split_sid,
                 space: Constructed::New(VaSpace::DEVICE_DEFAULT),
                 directory: None,
+                mmu_v1: false,
             })
             .unwrap();
         classes
